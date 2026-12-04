@@ -1,5 +1,5 @@
 {
   "title": "Guides",
   "root": true,
-  "pages": ["---Getting started---", "index", "quickstart", "---Fundamentals---", "...fundamentals", "resources"]
+  "pages": ["---Getting started---", "index", "quickstart", "replay-export", "---Fundamentals---", "...fundamentals", "resources"]
 }

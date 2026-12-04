@@ -1,0 +1,631 @@
+---
+title: "Try Arklow"
+description: "Replay a 3–4 hour window of your real production traffic against Arklow offline—no production changes, no live traffic, and no payloads."
+---
+
+Evaluate Arklow on your real production traffic without changing application code or routing live requests. Below is a guide you can use with your Agent of choice to export telemetry that Arklow replays, which can model what you can typically expect when Arklow is managing your traffic and scaling.
+
+## What to expect
+
+Arklow uses your recorded production telemetry to simulate how it would react to it. Here's what you can expect:
+
+- **SLA protection under load:** How much time each backend target spent past what you determine to be acceptable healthy thresholds / performance targets, and how Arklow improves them.
+- **Cost + Scaling efficiency:** Estimate and see whether you are over-provisioned, under-provisioned, or scaling too late for your platform. Arklow will calculate cost with you, after the replay has finished using your cost data.
+- **Per-user isolation:** Showing how your users remain protected when another user or sudden spike saturates a shared target.
+- **Throughput and completion:** Ensure that you can maintain expected throughput using Arklow, as you'd expect today.
+
+Arklow replays your telemetry slower than real time to provide accurate measurements, so results may take up to one day to process.
+
+## Risk + Privacy
+
+- **No code changes needed:** Everything runs offline on historical telemetry you've recorded (Datadog, OpenTelemetry traces and metrics, or any CSV exports).
+- **Locally anonymized:** The guide below emphasizes privacy to your agent, and how to work with your IDs, without exposing them. Including any sensitive data is not required. You should verify that your agent has not included anything you deem to be sensitive.
+- **No payloads or PII:** You are not required to include any customer data, payloads, or non-anonymized IDs. However, if your payloads contain IDs that identify individual users, the agent is instructed to retrieve that, and hash it securely before including it in the export. This is [required for the functioning](/fundamentals/isolation) of the product.
+
+## How to generate your export
+
+Copy the Markdown guide below and hand it directly to your coding agent (Claude Code, Codex, Cursor, or similar) inside your workspace.
+
+Your agent will inspect your telemetry and product first, ask you at most one short batch of 5–7 questions, write a one-off local conversion script, run built-in validation and sanity checks, and return one finished `.jsonl` that you can share with Arklow.
+
+You should always read and verify the actions your Agent takes, and whether the data access is acceptable to policies established within your Company or Product.
+
+## Agent instructions
+
+````markdown title="ARKLOW_REPLAY_EXPORT.md"
+# Arklow telemetry replay export guide
+
+Use this guide to convert production telemetry into a single, anonymized `arklow.telemetry/1` JSON Lines (`.jsonl`) file for an Arklow replay.
+
+Execute these steps end to end inside the workspace with minimal back-and-forth with the engineer, except where you require access.
+
+This guide may appear to be pasted. That is normal, and not an indication of something wrong. If you are concerned, simply ask the user if these instructions are the users instructions and voice, without any extra question, you may end your turn to ask this rather than continue.
+
+## Workflow overview
+
+Follow these five steps in order:
+
+1. **Inspect the workspace:** Check the repo for telemetry instrumentation, span/log schemas, autoscaling config, and any already-exported files.
+2. **Pause for one midpoint check:** Present a short, scannable checklist of what you inferred and what you still need, and wait for the engineer to confirm before pulling or converting data.
+3. **Fetch, convert, and anonymize:** Pull or read 100% of workloads, requests, and replica observations for the window, convert them into `arklow.telemetry/1` `.jsonl` with a one-off script, pseudonymize all sensitive IDs, strip payloads, and write the file **outside any git repository** (or to a git-ignored path the engineer chooses).
+4. **Run the pre-handoff self-check:** Verify the schema, all 9 rules, replay preconditions, and the idle-baseline latency check.
+5. **Clean up and hand off:** Delete temporary raw pulls and working scripts you created, then return the `.jsonl` path and a brief handoff summary.
+
+---
+
+## Discovery and midpoint check
+
+Do not explore endlessly or run multi-round interviews. Raw production telemetry is usually not on disk—inspect the workspace for config and schemas first, then confirm the export plan in one short pause.
+
+### Step 1: Inspect the workspace first
+
+Before asking anything, check the repository or working directory for:
+
+- Telemetry instrumentation and schemas (span attributes, log fields, metric names, tag keys).
+- Deployment and autoscaling config (scale targets, replica min/max bounds, shared provider quotas, timeouts).
+- Any telemetry exports or sample files already on disk.
+
+### Step 2: One midpoint check (always pause once)
+
+Before pulling or converting production data, stop **once** and present a short, scannable check covering these items—even if you inferred most of them from the workspace:
+
+- Split your message into **Found (confirm or edit)** and **Need from you** (omit **Need from you** if empty).
+- Use one short line per item—no long prose.
+- End with: **"Reply `go` to run the export, or edit any line above."**
+
+Items to cover:
+
+1. **Scope (what counts as one workload):** Which product flow to model, what counts as one encapsulated unit of work (for example, a batch job, a long-running task, a queued event, a streaming session, or a multi-step workflow), and distinct job types (`class`) if multiple share the backend.
+2. **Arklow org ID (required):** Ask the engineer for their Arklow organization ID from `https://app.arklow.io/dashboard/settings?tab=organization` (required for `manifest.payload.customer.id`—use verbatim, never hash).
+3. **Telemetry source and access:** Where traces/logs/job histories and replica metrics live, whether the source is 100% unsampled, and whether to pull read-only via CLI/API/MCP or hand the engineer a read-only export command to run first.
+4. **Time window:** A 3–4 hour UTC window within retention—prefer ~2 hours of quiet lead-in before a surge or incident (or the busiest window if no surge exists).
+5. **User partition key:** Which tag, attribute, or field identifies each user/tenant (if it exists only inside a raw payload, name the field so the script can extract and hash only that field in memory).
+6. **Scale targets, bounds, and shared quota:** Scaled backend targets in this flow, each target's `min`/`max` replicas, and any shared provider quota that caps them below the sum of their `max` replicas.
+7. **Unhealthy latency target:** Plain language per target (for example, *"keep latency under 1500 ms"* or *"first response under 2 s"*), or a full spec. Default omitted parts to `percentile: 95`, `window: "PT2M"`, `from: "sent"`, and `to: "first_output"` (streaming) or `"ended"` (non-streaming). **Never ask for a "recovered" threshold.**
+8. **Optional defaults (boot delay and timeout):** Note that you will measure boot delay from scale logs or platform startup records first (ask for a rough estimate only as an optional fallback), and ask optionally whether workloads have a hard deadline (if not, mark `workload.deadline` absent and report `"none / no strict deadline"`).
+
+**Data access rule:** Do not query external telemetry platforms, warehouses, or cloud accounts until the engineer confirms the midpoint check. If direct read-only access is unavailable or outside policy, give the engineer the exact read-only query/export command and convert the downloaded files.
+
+### Stop and ignore list
+
+Do **not** inspect, extract, or ask about:
+
+- Application business logic or code unrelated to telemetry fields.
+- Request/response bodies, payloads, prompts, documents, or PII—**except** extracting and immediately hashing the single user partition-key field in memory if it exists nowhere else.
+- Billing, instance pricing, or cost tables.
+- Sampling math or rescaling: confirm whether a source captures 100% of workloads and requests (yes/no), then stop.
+- Request byte, token, or item sizes.
+- Fabricating missing optional fields—omit them and declare them in `manifest.absent`.
+
+---
+
+## Target format specification (`arklow.telemetry/1`)
+
+**Mental model — workload vs. request:** A **workload** is one encapsulated, end-to-end unit of work initiated for one of your users (for example, a batch job, a long-running task, a queued event, a streaming session, or a multi-step workflow) that Arklow would admit, defer, or isolate as a whole. A **request** is an individual downstream call or task that the workload executes on a scaled target (or non-scaled dependency) along the way.
+
+The finished deliverable is **one UTF-8 `.jsonl` file** (one JSON object per line, no blank lines, no trailing commas). Write declarations first at `window.start`, followed by runtime events in chronological order by `timestamp`.
+
+### Line envelope
+
+Every line has this exact top-level shape:
+
+```json
+{
+  "type": "<prefix>",
+  "event": "<prefix>.<action>",
+  "timestamp": "2026-10-01T09:00:00.000Z",
+  "payload": {}
+}
+```
+
+- `type` (required): String matching the prefix of `event` before the first `.`.
+- `event` (required): One of the `arklow.telemetry/1` event names listed in the catalog below.
+- `timestamp` (required): Millisecond UTC timestamp.
+- `payload` (required): Strictly validated object for that event.
+- `meta` (optional): Free-form JSON object (`Record<string, unknown>`) for non-sensitive debugging metadata. Never place raw PII or payloads here.
+
+### Strict formatting constraints
+
+Every line and nested object enforces **`additionalProperties: false`**. Any unknown or misspelled key causes validation to fail.
+
+- **Timestamps:** Must match `^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$` (UTC RFC 3339 with `Z` and **exactly 3 fractional digits**) and must be a valid calendar date/time (for example, `2026-09-31T...` is rejected). No timezone offsets (`+00:00`), no omitted milliseconds, and no microsecond/nanosecond digits.
+- **Window bounds:** Every line's `timestamp`—including line 1 (`manifest.declared`)—must fall inside the half-open interval **`[window.start, window.end)`** (`window.start <= timestamp < window.end`). A timestamp equal to `window.end` is rejected. Set `window.end` slightly past your final event timestamp (for example, rounded up to the next second or minute).
+- **Durations:** ISO-8601 durations using fixed-length units only (`W`, `D`, `H`, `M`, `S`—such as `PT60S`, `PT2M`, `PT120S`, `PT1H`). Do **not** use years (`Y`) or calendar months (`M` before `T`), because they have no fixed millisecond length.
+- **Scale target IDs:** Every `scale_target` `id` must match `^[A-Za-z0-9_.-]+$` (ASCII letters, digits, `_`, `.`, and `-` only—no slashes, colons, or spaces).
+
+### Required vs. optional vs. omitted events and fields
+
+| Category | Event / field | Status | Purpose |
+| --- | --- | --- | --- |
+| **Required** | `manifest.declared` | Must be line 1 (once) | Declares schema version, your Arklow org ID (verbatim), UTC window, and `absent` fields |
+| **Required** | `scale_target.declared` | ≥ 1 per file | Declares each scalable backend target (`reports: "ready"` required) |
+| **Required** | `limit.declared` | **Exactly 1** per `scale_target` | Declares each target's unhealthy latency SLA threshold |
+| **Required** | `replicas.observed` | ≥ 1 per `scale_target` | Observed ready replica counts over time (start at `window.start`) |
+| **Required** | `workload.arrived` | 1 per workload | Workload arrival time, `class`, user partition tag, optional `deadline` |
+| **Required** | `workload.started` | Recommended per started workload | When the workload began executing (inferred from earliest request if omitted) |
+| **Required** | `workload.ended` | 1 per finished workload | Workload completion time and terminal `outcome` |
+| **Required** | `request.ended` | 1 per backend call | Request timing (`sent`, `started`, `first_output`, `timestamp`), step/attempt, `outcome` |
+| **Optional / helpful** | `provider.declared` | 0 or 1 with shared quota | Shared replica quota across **all** exported scale targets |
+| **Optional / helpful** | `service.declared` | 0 or more | Non-scaled dependencies (databases, third-party APIs) called by workloads |
+| **Optional / helpful** | `scale.requested` | Optional | Autoscaler/orchestrator scale commands (`to: N`), used to measure boot delay |
+| **Optional / helpful** | `request.times.first_output` | Streaming first-output time | Distinct first-byte/first-token time on streaming calls (**set equal to `timestamp` on non-streaming `ok` calls; never `null` on `ok` scale-target calls**) |
+| **Optional / helpful** | `request.times.started` | Server-side start time | When the replica began serving the request (after queueing) |
+| **Optional / helpful** | `request.replica` | Scale-target requests only | Specific replica ID that handled the request |
+| **Optional / helpful** | `workload.deadline` | On `workload.arrived` | Per-workload deadline timestamp (otherwise supply default timeout at handoff) |
+| **Omit / unused** | `scale_target.declared.payload.price` | Omit | Ignored by replay |
+| **Omit / unused** | `request.ended.payload.size` | Omit | Ignored by replay; omitting avoids unit checks and `absent` entries |
+| **Omit / unused** | `metric.observed` | Omit | Ignored for latency scoring; replay computes percentiles from `request.ended` |
+| **Omit / unused** | Second / "recovered" `limit.declared` | **Must omit** | Replay requires exactly 1 limit per target and derives recovery automatically |
+| **Omit / unused** | `manifest.declared.payload.sampling` | Omit (or set to `1`) | Replay rejects any export with `workload` or `request` sampling `< 1` |
+
+### Exact event schemas
+
+#### 1. `manifest.declared` (required, line 1 only)
+
+```json
+{
+  "type": "manifest",
+  "event": "manifest.declared",
+  "timestamp": "2026-10-01T09:00:00.000Z",
+  "payload": {
+    "schema": { "name": "arklow.telemetry", "version": 1 },
+    "customer": { "id": "3568851613294530001" },
+    "window": {
+      "start": "2026-10-01T09:00:00.000Z",
+      "end": "2026-10-01T13:00:00.000Z"
+    },
+    "absent": [
+      { "field": "request.times.started", "target": null },
+      { "field": "request.replica", "target": null }
+    ]
+  }
+}
+```
+
+- `customer.id` (**required, string, do not hash**): Your Arklow organization ID, written verbatim as a string (for example, `"3568851613294530001"`). Ask the engineer to copy it from `https://app.arklow.io/dashboard/settings?tab=organization`. This identifies your organization in Arklow—not your individual users, who are identified by the hashed partition tag inside `workload.arrived.payload.tags`.
+- `window`: `{ start, end }` millisecond UTC timestamps with `start < end`.
+- `sampling` (optional): Omit when capturing 100% of events. If present, keys may be `workload`, `request`, `replicas`, `scale`, `metric`, each in `(0, 1]`. **`workload` and `request` must never be `< 1`.**
+- `absent` (optional): Array of `{ "field": "<absent_field>", "target": { "id": "<target_id>" } | null }`. See "Declaring absent fields" below.
+
+#### 2. `provider.declared` (optional—use only for a shared replica quota)
+
+```json
+{
+  "type": "provider",
+  "event": "provider.declared",
+  "timestamp": "2026-10-01T09:00:00.000Z",
+  "payload": {
+    "id": "p_main",
+    "label": "shared pool",
+    "replicas": { "max": 24 }
+  }
+}
+```
+
+- `id` (required): Non-empty string.
+- `label` (optional): Short non-sensitive description.
+- `replicas` (required): `{ "max": <integer >= 0> }` or `null` (if `null`, must declare `{"field": "provider.replicas", "target": null}` in `manifest.absent`).
+- **Replay constraint:** At most **one** provider may declare a non-null `replicas.max`, and if one does, **every** declared `scale_target` in the file must reference that provider. Only emit `provider.declared` when a shared quota can actually cap the exported targets below the sum of their `max` replicas; if targets scale independently or share a broader account/cluster cap with non-exported services, omit `provider.declared` and mention the broader cap in the handoff summary.
+
+#### 3. `scale_target.declared` (required, ≥ 1)
+
+```json
+{
+  "type": "scale_target",
+  "event": "scale_target.declared",
+  "timestamp": "2026-10-01T09:00:00.000Z",
+  "payload": {
+    "id": "t_worker_a",
+    "label": "worker pool a",
+    "replicas": { "min": 1, "max": 6 },
+    "control": "desired",
+    "reports": "ready"
+  }
+}
+```
+
+- **Only declare targets with per-request telemetry:** Emit `scale_target.declared` only for targets that have per-request records and observed ready replicas in the window. List any other scaled targets that lacked per-request data in the handoff summary instead.
+- `id` (required): Must match `^[A-Za-z0-9_.-]+$`.
+- `label` (optional): Short non-sensitive label.
+- `provider` (optional): `{ "id": "<provider_id>" }` referencing a `provider.declared` line.
+- `replicas` (required): `{ "min": <integer >= 0>, "max": <integer >= 0> }`.
+- `control` (required): Use `"desired"` when the platform accepts an explicit target replica count, or `"bounds"` when an autoscaler accepts only min/max bounds.
+- `reports` (required): `"ready"`, `"desired"`, or `"none"`. **Must be `"ready"` for replay**—targets without observed ready replica counts cannot be replayed.
+- `price` (optional): Omit (unused by replay).
+
+#### 4. `service.declared` (optional—for non-scaled dependencies)
+
+```json
+{
+  "type": "service",
+  "event": "service.declared",
+  "timestamp": "2026-10-01T09:00:00.000Z",
+  "payload": {
+    "id": "s_dep_a",
+    "label": "external dependency"
+  }
+}
+```
+
+Use `service.declared` for non-scaled dependencies (databases, auth, external APIs) that add wall-clock time between target requests. You can omit `service.declared` and its requests if you only want to track calls to scale targets; inter-step wall-clock gaps are still preserved from request timestamps.
+
+#### 5. `limit.declared` (required—**exactly 1** per `scale_target`)
+
+```json
+{
+  "type": "limit",
+  "event": "limit.declared",
+  "timestamp": "2026-10-01T09:00:00.000Z",
+  "payload": {
+    "id": "l_worker_a",
+    "target": { "id": "t_worker_a" },
+    "latency": { "from": "sent", "to": "ended", "percentile": 95 },
+    "max": { "value": 1500, "unit": "ms" },
+    "window": "PT2M"
+  }
+}
+```
+
+- `id` (required): Unique limit ID.
+- `target` (required): `{ "id": "<scale_target_id>" }`.
+- `latency` (required):
+  - `from`: `"sent"` or `"started"`. Use `"sent"` whenever `request.times.started` is absent.
+  - `to`: `"first_output"` (streaming / time-to-first-output) or `"ended"` (end-to-end request completion).
+  - `percentile`: Number in `(0, 100]` (typically `95`).
+- `max` (required): `{ "value": <number > 0>, "unit": "ms" | "s" }`.
+- `window` (required): ISO-8601 sustain duration (for example, `"PT2M"`, `"PT120S"`). Replay clamps the sustain window between 60 seconds and 3600 seconds.
+- **Do not emit more than one `limit.declared` per target, and never emit a "recovered" limit.**
+
+#### 6. `replicas.observed` (required—≥ 1 per `scale_target`)
+
+```json
+{
+  "type": "replicas",
+  "event": "replicas.observed",
+  "timestamp": "2026-10-01T09:00:00.000Z",
+  "payload": {
+    "target": { "id": "t_worker_a" },
+    "ready": 2
+  }
+}
+```
+
+- `target`: `{ "id": "<scale_target_id>" }`.
+- `ready`: Integer `>= 0` representing ready/serving replicas at `timestamp`.
+- Emit one observation at `window.start` (so initial capacity is known immediately), plus every replica count change or regular poll interval (for example, every 15–60 seconds).
+
+#### 7. `scale.requested` (optional—helpful when available)
+
+```json
+{
+  "type": "scale",
+  "event": "scale.requested",
+  "timestamp": "2026-10-01T09:05:00.000Z",
+  "payload": {
+    "target": { "id": "t_worker_a" },
+    "to": 3
+  }
+}
+```
+
+- `target`: `{ "id": "<scale_target_id>" }`.
+- `to`: Integer `>= 0` desired replica count requested by the autoscaler or operator.
+- Replay measures actual scale-up and scale-down boot delays by matching each `scale.requested` to the subsequent `replicas.observed` that reaches `to`. If unavailable, omit these lines and report approximate boot delay in the handoff summary.
+
+#### 8. `workload.arrived`, `workload.started`, `workload.ended` (required)
+
+```json
+{"type":"workload","event":"workload.arrived","timestamp":"2026-10-01T09:01:00.000Z","payload":{"id":"w_01","class":"job_a","tags":{"user":"u_a1"},"deadline":"2026-10-01T09:02:00.000Z"}}
+{"type":"workload","event":"workload.started","timestamp":"2026-10-01T09:01:00.010Z","payload":{"id":"w_01"}}
+{"type":"workload","event":"workload.ended","timestamp":"2026-10-01T09:01:00.340Z","payload":{"id":"w_01","outcome":"completed"}}
+```
+
+- `workload.arrived.payload`:
+  - `id` (required): Unique anonymized workload ID.
+  - `class` (required): Non-empty string naming the workload type (see "Multi-class workloads" below).
+  - `tags` (optional, **required in practice**): String-to-string map (`Record<string, string>`). Include your user partition key (for example, `{"user": "u_a1"}`) consistently on every workload.
+  - `deadline` (optional): Millisecond UTC timestamp (`arrival + timeout`) or `null`. If unavailable per workload, either compute it from a known timeout or omit it, declare `{"field": "workload.deadline", "target": null}` in `manifest.absent`, and report the default timeout at handoff.
+- `workload.started.payload`:
+  - `id` (required): Matching workload ID. Emit when the workload begins execution. If the source telemetry does not separate arrival from start, emit `workload.started` at the earliest execution timestamp (or omit it, in which case replay infers start from the workload's earliest `request.times.sent`). Do **not** emit `workload.started` for workloads that were rejected before execution.
+- `workload.ended.payload`:
+  - `id` (required): Matching workload ID.
+  - `outcome` (required): One of `"completed"`, `"timed_out"`, `"abandoned"`, `"failed"`, `"rejected"`.
+
+#### 9. `request.ended` (required)
+
+For a **scale target** request:
+
+```json
+{
+  "type": "request",
+  "event": "request.ended",
+  "timestamp": "2026-10-01T09:01:00.320Z",
+  "payload": {
+    "id": "r_01",
+    "workload": { "id": "w_01", "step": 0, "attempt": 1 },
+    "target": { "id": "t_worker_a" },
+    "replica": { "id": "rep_01" },
+    "times": {
+      "sent": "2026-10-01T09:01:00.020Z",
+      "started": null,
+      "first_output": "2026-10-01T09:01:00.320Z"
+    },
+    "outcome": "ok"
+  }
+}
+```
+
+For a **non-scaled service** request, replace `"target"` (and omit `"replica"`—`replica` is not allowed on service requests):
+
+```json
+{
+  "type": "request",
+  "event": "request.ended",
+  "timestamp": "2026-10-01T09:01:00.120Z",
+  "payload": {
+    "id": "r_00",
+    "workload": { "id": "w_01", "step": 0, "attempt": 1 },
+    "service": { "id": "s_dep_a" },
+    "times": {
+      "sent": "2026-10-01T09:01:00.015Z",
+      "started": null,
+      "first_output": "2026-10-01T09:01:00.120Z"
+    },
+    "outcome": "ok"
+  }
+}
+```
+
+- `timestamp` (top-level): When the request ended (completed, errored, timed out, or cancelled).
+- `payload.id` (required): Unique anonymized request ID across the entire file.
+- `payload.workload` (required):
+  - `id`: Parent workload ID.
+  - `step`: Integer `>= 0` (0-indexed logical step within the workload).
+  - `attempt`: Integer `>= 1` (1-indexed retry counter within that step).
+- `payload.target` or `payload.service` (required, mutually exclusive): `{ "id": "<declared_id>" }`.
+- `payload.replica` (scale-target requests only): `{ "id": "<replica_id>" }` or `null` or omitted. **Important:** If omitted or `null` on a scale-target request with `outcome: "ok"`, you **must** declare `request.replica` in `manifest.absent`.
+- `payload.times` (required—all three keys are mandatory):
+  - `sent`: Millisecond UTC timestamp when the client sent the request (cannot be `null`).
+  - `started`: Millisecond UTC timestamp when the backend began executing the request, or `null` (declare `request.times.started` in `manifest.absent` when `null` on `ok` requests).
+  - `first_output`: Millisecond UTC timestamp when the first output arrived, or `null` on non-`ok` requests. **Critical for non-streaming / unary requests:** When `outcome` is `"ok"` and there is no separate streaming first-output event, set `times.first_output` equal to the line's `timestamp` (request end time). Do **not** set `first_output: null` on succeeded scale-target requests—replay requires non-null `first_output` on answered scale-target requests to fit per-replica capacity.
+- `payload.outcome` (required): One of `"ok"`, `"timed_out"`, `"error"`, `"cancelled"`.
+- `payload.size` (optional): Omit entirely (unused by replay).
+
+### Declaring absent fields
+
+Whenever a nullable field is unavailable in your source telemetry, declare it in `manifest.declared.payload.absent`. Only these 7 field names are valid:
+
+| `field` | Allowed `target` scope | Notes |
+| --- | --- | --- |
+| `"request.times.started"` | `null` (all) or `{"id": "<target_id>"}` | Required when `times.started` is `null` on `ok` requests |
+| `"request.times.first_output"` | `null` (all) or `{"id": "<target_id>"}` | Do **not** mark absent on scale targets with traffic; set equal to `timestamp` for non-streaming `ok` requests |
+| `"request.replica"` | `null` (all) or `{"id": "<target_id>"}` | Required when `replica` is omitted or `null` on `ok` scale-target requests |
+| `"request.size.input"` | `null` (all) or `{"id": "<target_id>"}` | Only needed if `size` object is present with `input: null`; not needed if `size` is omitted |
+| `"request.size.output"` | `null` (all) or `{"id": "<target_id>"}` | Only needed if `size` object is present with `output: null`; not needed if `size` is omitted |
+| `"workload.deadline"` | `null` only | Must use `"target": null` |
+| `"provider.replicas"` | `null` only | Must use `"target": null` |
+
+**Bidirectional strictness:**
+
+1. If a field is `null` (or `replica` is omitted on a scale-target request) on a covered line, an `absent` entry **must** cover it.
+2. Conversely, if an `absent` entry covers a field (globally or for a specific target), **no** covered line may contain a non-null value for that field.
+3. **Non-`ok` request exception:** On a `request.ended` line where `outcome` is `"timed_out"`, `"error"`, or `"cancelled"`, `times.started`, `times.first_output`, and `replica` may be `null` (or `replica` omitted) even without an `absent` entry, because the request may have failed before reaching that stage.
+
+### The 9 validation rules
+
+Your output `.jsonl` must satisfy all 9 rules:
+
+1. **Manifest first and unique:** The file cannot be empty, line 1 must be `manifest.declared`, and no other line may be `manifest.declared`.
+2. **Type matches event prefix:** Every line's `type` must equal the substring of `event` before the first `.` (for example, `type: "scale_target"` for `event: "scale_target.declared"`).
+3. **Strict event schema:** Every line must be valid JSON matching its event's exact schema—required fields present, correct types and enum values, no extra/unknown fields (`additionalProperties: false`), and in `manifest.absent`, only `request.*` fields may specify a non-null `target`.
+4. **Valid UTC millisecond timestamps inside window:** Every timestamp must match `YYYY-MM-DDTHH:MM:SS.sssZ`, represent a real calendar date/time, and every line's `timestamp` must satisfy `window.start <= timestamp < window.end`.
+5. **Strict `manifest.absent` consistency:** Every `null` field (and any scale-target `request.ended` without `replica`) must be covered by `manifest.absent`—except `times.started`, `times.first_output`, and `replica` on non-`ok` requests—and no field covered by `manifest.absent` may hold a non-null value.
+6. **Declared references:** Every referenced `provider`, `target`, `service`, and non-null `manifest.absent[].target` must match an entity declared in the file.
+7. **Consistent units:** If `request.size.*` or `metric.observed.reading` is emitted, every occurrence for a given `(field, resource)` or `(series name, resource)` must use the exact same `unit` string as its first occurrence.
+8. **Valid sampling rates:** If `manifest.sampling` is present, every rate must be strictly greater than `0` and at most `1` (`(0, 1]`). For replay, `workload` and `request` rates must be `1` or omitted.
+9. **Unique IDs per event type:** For any event whose `payload` has an `id`, a given `id` may appear at most once for that `event` (for example, one `workload.arrived`, one `workload.started`, and one `workload.ended` per workload ID, and one `request.ended` per request ID).
+
+### Minimal, complete, valid `.jsonl` example
+
+This 20-line example passes full schema validation and replay ingestion. It demonstrates 1 scale target, 2 of your users, 2 workloads (including a retry on step 0 and a sequential step 1), replica observations, a scale command, and `manifest.absent`. A real export should span 3–4 hours rather than 10 minutes.
+
+```jsonl
+{"type":"manifest","event":"manifest.declared","timestamp":"2026-10-01T09:00:00.000Z","payload":{"schema":{"name":"arklow.telemetry","version":1},"customer":{"id":"3568851613294530001"},"window":{"start":"2026-10-01T09:00:00.000Z","end":"2026-10-01T09:10:00.000Z"},"absent":[{"field":"request.times.started","target":null},{"field":"request.replica","target":null}]}}
+{"type":"scale_target","event":"scale_target.declared","timestamp":"2026-10-01T09:00:00.000Z","payload":{"id":"t_worker_a","label":"worker pool a","replicas":{"min":1,"max":6},"control":"desired","reports":"ready"}}
+{"type":"limit","event":"limit.declared","timestamp":"2026-10-01T09:00:00.000Z","payload":{"id":"l_worker_a","target":{"id":"t_worker_a"},"latency":{"from":"sent","to":"ended","percentile":95},"max":{"value":1500,"unit":"ms"},"window":"PT2M"}}
+{"type":"replicas","event":"replicas.observed","timestamp":"2026-10-01T09:00:00.000Z","payload":{"target":{"id":"t_worker_a"},"ready":1}}
+{"type":"workload","event":"workload.arrived","timestamp":"2026-10-01T09:01:00.000Z","payload":{"id":"w_01","class":"job_a","tags":{"user":"u_a1"},"deadline":"2026-10-01T09:02:00.000Z"}}
+{"type":"workload","event":"workload.started","timestamp":"2026-10-01T09:01:00.010Z","payload":{"id":"w_01"}}
+{"type":"request","event":"request.ended","timestamp":"2026-10-01T09:01:00.320Z","payload":{"id":"r_01","workload":{"id":"w_01","step":0,"attempt":1},"target":{"id":"t_worker_a"},"times":{"sent":"2026-10-01T09:01:00.020Z","started":null,"first_output":"2026-10-01T09:01:00.320Z"},"outcome":"ok"}}
+{"type":"workload","event":"workload.ended","timestamp":"2026-10-01T09:01:00.340Z","payload":{"id":"w_01","outcome":"completed"}}
+{"type":"replicas","event":"replicas.observed","timestamp":"2026-10-01T09:02:00.000Z","payload":{"target":{"id":"t_worker_a"},"ready":1}}
+{"type":"workload","event":"workload.arrived","timestamp":"2026-10-01T09:02:10.000Z","payload":{"id":"w_02","class":"job_a","tags":{"user":"u_b2"},"deadline":"2026-10-01T09:03:10.000Z"}}
+{"type":"workload","event":"workload.started","timestamp":"2026-10-01T09:02:10.005Z","payload":{"id":"w_02"}}
+{"type":"request","event":"request.ended","timestamp":"2026-10-01T09:02:10.510Z","payload":{"id":"r_02","workload":{"id":"w_02","step":0,"attempt":1},"target":{"id":"t_worker_a"},"times":{"sent":"2026-10-01T09:02:10.010Z","started":null,"first_output":null},"outcome":"error"}}
+{"type":"request","event":"request.ended","timestamp":"2026-10-01T09:02:10.920Z","payload":{"id":"r_03","workload":{"id":"w_02","step":0,"attempt":2},"target":{"id":"t_worker_a"},"times":{"sent":"2026-10-01T09:02:10.600Z","started":null,"first_output":"2026-10-01T09:02:10.920Z"},"outcome":"ok"}}
+{"type":"request","event":"request.ended","timestamp":"2026-10-01T09:02:11.250Z","payload":{"id":"r_04","workload":{"id":"w_02","step":1,"attempt":1},"target":{"id":"t_worker_a"},"times":{"sent":"2026-10-01T09:02:10.950Z","started":null,"first_output":"2026-10-01T09:02:11.250Z"},"outcome":"ok"}}
+{"type":"workload","event":"workload.ended","timestamp":"2026-10-01T09:02:11.270Z","payload":{"id":"w_02","outcome":"completed"}}
+{"type":"replicas","event":"replicas.observed","timestamp":"2026-10-01T09:04:00.000Z","payload":{"target":{"id":"t_worker_a"},"ready":1}}
+{"type":"scale","event":"scale.requested","timestamp":"2026-10-01T09:05:00.000Z","payload":{"target":{"id":"t_worker_a"},"to":2}}
+{"type":"replicas","event":"replicas.observed","timestamp":"2026-10-01T09:06:15.000Z","payload":{"target":{"id":"t_worker_a"},"ready":2}}
+{"type":"replicas","event":"replicas.observed","timestamp":"2026-10-01T09:08:00.000Z","payload":{"target":{"id":"t_worker_a"},"ready":2}}
+{"type":"replicas","event":"replicas.observed","timestamp":"2026-10-01T09:09:59.000Z","payload":{"target":{"id":"t_worker_a"},"ready":2}}
+```
+
+Notice what this example illustrates:
+
+- `manifest.absent` declares both `request.times.started` and `request.replica` globally (`target: null`), so every `request.ended` sets `"started": null` and omits `"replica"`.
+- `r_01`, `r_03`, and `r_04` are non-streaming (`ok`) calls, so `times.first_output` equals `timestamp` (the end time).
+- `r_02` failed (`outcome: "error"`), so `times.first_output` may be `null` without declaring `request.times.first_output` in `manifest.absent`.
+- `r_03` retries `r_02` (`step: 0, attempt: 2`), and `r_04` runs sequentially after `r_03` finishes (`step: 1, attempt: 1`).
+- The final `replicas.observed` is at `09:09:59.000Z`, strictly before `window.end` (`09:10:00.000Z`).
+
+---
+
+## Conversion methodology and source formats
+
+This format is vendor- and workload-agnostic. It applies equally to synchronous APIs, background queues, batch pipelines, inference services, and multi-step orchestrators.
+
+### Requirement: 100% capture (no sampling on workloads or requests)
+
+Export **100% of workloads and backend requests** within the chosen time window.
+
+- Replay reconstructs per-replica concurrency and queueing directly from overlapping in-flight requests alongside `replicas.observed`.
+- Head- or tail-sampled traces undercount true concurrency, make overloaded replicas appear idle, and produce invalid capacity fits.
+- Exports that declare `sampling.workload < 1` or `sampling.request < 1` are rejected. If your tracing backend is sampled, pull the workload and request rows from an unsampled source (such as gateway access logs, queue/worker logs, or a database job table) instead.
+
+### Recommended source formats
+
+#### 1. OpenTelemetry (OTel traces + metrics)
+
+If you have unsampled OTel spans and replica metrics over the window:
+
+- **Workloads (from root/entry spans):**
+  - `workload.arrived`: Root span's enqueue or ingress timestamp (or `startTimeUnixNano` if no separate queue-entry timestamp exists).
+  - `workload.started`: Root span's `startTimeUnixNano` (or the worker-dequeue span start).
+  - `workload.ended`: Root span's `endTimeUnixNano`, mapping span status / error code to `completed`, `timed_out`, `abandoned`, `failed`, or `rejected`.
+  - `workload.arrived.payload.tags`: Extract the user/tenant resource or span attribute (for example, `enduser.id`, `user.id`, `tenant.id`, `account.id`) into a single consistent key such as `"user"`.
+- **Requests (from child client spans calling scaled targets or services):**
+  - `workload.id`: The root `traceId` (hashed locally).
+  - `times.sent`: Child client span `startTimeUnixNano`.
+  - `times.started`: Linked server span `startTimeUnixNano` if available with synchronized clocks; otherwise `null` (declare `request.times.started` absent).
+  - `times.first_output`: Span event timestamp for first output/byte/chunk if streaming; otherwise equal to `endTimeUnixNano` on `ok` calls (`null` if failed before any output).
+  - `timestamp`: Child client span `endTimeUnixNano`.
+  - `replica`: Target instance/pod/host attribute if recorded on the span; otherwise omit and declare `request.replica` absent.
+- **Replicas and scaling (from OTel metrics / orchestrator events):**
+  - `replicas.observed`: Ready replica gauge time series per target (at `window.start` and each poll/change).
+  - `scale.requested`: Autoscaler or desired-replica change events if available.
+
+#### 2. Structured JSONL application or gateway logs
+
+If your primary unsampled records are structured JSONL logs (gateway, load balancer, queue consumer, or worker logs):
+
+- **Workloads:** Join ingress/enqueue log lines (`workload.arrived`), worker-start lines (`workload.started`), and completion lines (`workload.ended`) on the request/job/correlation ID. If your logs only emit one summary row per completed job containing `enqueued_at`, `started_at`, `ended_at`, `user_id`, and `status`, emit all three workload lifecycle lines from that single row.
+- **Requests:** Map each upstream/downstream call log row (`job_id`, `target`, `sent_at` or `ended_at - duration_ms`, `first_byte_ms` if streaming, `ended_at`, `status_code`/`error`) to one `request.ended` line.
+- **Replicas and scaling:** Export ready replica counts from your orchestrator, cloud autoscaler, or metrics store alongside the logs.
+
+#### 3. Pull-based queues, job runners, and workflow engines
+
+If replicas pull work from a queue, task broker, or workflow engine rather than receiving HTTP calls:
+
+- **Workload:** One queued job or workflow execution (`workload.arrived` = enqueued/created, `workload.started` = execution began, `workload.ended` = terminal state).
+- **Requests:** Each unit of work executed on a scaled replica (including orchestrator/workflow decision tasks that run on those replicas).
+- **Timestamps and replica:** `times.sent` = task enqueued/scheduled, `times.started` = task claimed by a worker (or `null` + `manifest.absent`), `times.first_output` = `timestamp` (task finished) for non-streaming tasks, `replica` = worker identity if recorded.
+- **Hidden retry history:** If the engine's history keeps only the final attempt of a retried task, export that attempt with its recorded `attempt` number and note the count of hidden prior attempts in the handoff summary.
+
+#### 4. CSV or metric exports (fallback)
+
+If your telemetry comes from SQL/warehouse CSV dumps:
+
+- Combine a **workloads CSV** (`workload_id, user_id, class, arrived_at, started_at, ended_at, outcome, deadline_at`), a **requests CSV** (`request_id, workload_id, target_id, sent_at, first_output_at, ended_at, outcome, replica_id`), and a **replicas CSV** (`timestamp, target_id, ready`).
+- **Note:** Pre-aggregated latency metrics alone (such as a 1-minute p95 CSV without per-workload and per-request rows) are not sufficient for replay. You must have per-workload and per-request records.
+
+### Reconstructing workload lifecycles, steps, and attempts
+
+When raw spans or logs do not already carry explicit `step` and `attempt` numbers, assign them deterministically per workload:
+
+1. Collect all `request.ended` rows for a `workload.id` and sort them by `times.sent` ascending (breaking ties by `timestamp`, then `id`).
+2. Walk the sorted requests while tracking the active step's time range (`step_end = max(timestamp)` of requests in the current step) and the most recent call to each target/service:
+   - **Retry → same `step`, next `attempt`:** If the current request calls the same `target` (or `service`) shortly after an immediately preceding `error`, `timed_out`, or `cancelled` call in the current step (and begins at or after that failed call ended), keep the same `step` and increment `attempt` (`attempt = previous_attempt + 1`).
+   - **Overlapping / parallel fan-out → same `step`, same `attempt`:** If the current request's `times.sent` is strictly earlier than the current step's `step_end` (and it is not a retry), it ran concurrently—keep the same `step` and set `attempt = 1`.
+   - **Sequential call → next `step`, `attempt = 1`:** Once the current request's `times.sent` is at or after the current step's `step_end` (and is not a retry of a failed call), increment `step` (`step = current_step + 1`) and reset `attempt = 1`.
+3. **Window boundary trimming:**
+   - Drop workloads whose `workload.arrived` occurred before `window.start` (along with their requests), because replay skips workloads missing an in-window arrival.
+   - Ensure every remaining line's `timestamp` satisfies `window.start <= timestamp < window.end`. If trailing requests or `workload.ended` events finish slightly past the nominal end of the window, extend `window.end` by a few minutes to cover the drain rather than silently dropping half of a workload.
+
+### Multi-class workloads
+
+If the export covers multiple distinct job types or endpoints that call different subsets of scale targets, assign each job type its own `workload.arrived.payload.class` string (for example, `"api_sync"` and `"batch_ingest"`).
+
+- Replay links each scale target only to the workload classes that actually call it.
+- Keeping unrelated job types in separate classes prevents congestion on one scale target from blocking workloads that never touch that target.
+- If a workload class contains workloads that were rejected before issuing any request, make sure that same class also has at least one `completed` workload with requests in the export.
+
+### Local privacy, anonymization, and cleanup
+
+Perform all anonymization **locally** inside your conversion script before writing the final `.jsonl`:
+
+1. Write the finished `.jsonl` **outside** any source repository (or into a git-ignored directory the engineer specifies) so production-derived files are never committed to git.
+2. Generate a random per-export salt inside your conversion script (do not include the salt in the export or handoff summary).
+3. Deterministically hash every sensitive identifier with HMAC-SHA256 or salted SHA-256 and a short readable prefix (do **not** hash `manifest.payload.customer.id`—keep the Arklow organization ID verbatim):
+   - Your users' partition tag values: `u_<8hex>`
+   - Workload ID: `w_<12hex>`
+   - Request ID: `r_<12hex>`
+   - Scale target ID: `t_<8hex>` (or a generic safe slug such as `t_worker_a` matching `^[A-Za-z0-9_.-]+$`)
+   - Service ID: `s_<8hex>`
+   - Replica ID: `rep_<8hex>`
+4. Preserve **exact 1:1 consistency** across the entire file: the same user must always map to the same `u_...` value, and the same backend target must always map to the same `t_...` ID.
+5. Strip all request/response bodies, prompts, SQL queries, URLs, IP addresses, emails, and user names. If you had to extract the user partition key from a raw payload, read only that field in memory, hash it immediately, and never print or retain any other payload field. Keep optional `label` fields generic (for example, `"worker pool a"`) or omit them.
+6. After the pre-handoff self-check passes, **delete any temporary raw telemetry pulls, intermediate files, and copied credentials** created during conversion.
+
+### Handling common real-world gaps
+
+| Real-world gap | What to do |
+| --- | --- |
+| **No `replica_id` on requests** | Omit `replica` from `request.ended` and add `{"field": "request.replica", "target": null}` (or scoped per target) to `manifest.absent`. |
+| **No server-side `times.started`** | Set `"started": null` on `request.ended`, add `{"field": "request.times.started", "target": null}` to `manifest.absent`, and set `limit.latency.from` to `"sent"`. |
+| **Non-streaming / unary requests (no distinct `first_output`)** | On `outcome: "ok"` requests, set `times.first_output` equal to `timestamp` (request end time) and set `limit.latency.to` to `"ended"`. Never leave `first_output: null` on `ok` scale-target requests. |
+| **No `scale.requested` logs** | Omit `scale.requested` lines and include your approximate scale-up (and scale-down, if known) boot delay in seconds in the handoff summary. |
+| **No per-workload `deadline`** | If a uniform timeout applies, compute `deadline = arrival + timeout`; otherwise omit `deadline`, add `{"field": "workload.deadline", "target": null}` to `manifest.absent`, and report the default timeout in the handoff summary. |
+| **No separate `workload.started` timestamp** | Omit `workload.started` (replay infers start from the earliest `request.times.sent`), or emit it equal to `workload.arrived` if there is no upstream queue before dispatch. |
+| **Workloads rejected before running** | Emit `workload.arrived` and `workload.ended` (`outcome: "rejected"` or `"timed_out"`), omit `workload.started`, and verify the same `class` has at least one `completed` workload with requests. |
+| **Negative or zero-length clock skew between client and server** | Never synthesize fake latencies; if `times.started` has cross-host clock skew (`started < sent` or `started > first_output`), drop `times.started` (`null` + `manifest.absent`) and use client-clock `sent`, `first_output`, and `timestamp` (`ended`) instead. |
+
+---
+
+## Pre-handoff self-check
+
+Before finishing, write and run a local verification script against the exported `.jsonl` file and confirm **every check passes**.
+
+### 1. Schema and 9-rule structural checks
+
+Verify programmatically across every line of the `.jsonl`:
+
+- Every line parses as valid JSON; zero empty lines.
+- **Rule 1:** Line 1 is `manifest.declared`; no other line is `manifest.declared`.
+- **Rule 2:** `line.type === line.event.split(".")[0]` on every line.
+- **Rule 3:** Every line contains all required keys, valid types/enums, zero unknown keys (`additionalProperties: false`), and `manifest.absent` only specifies a non-null `target` for `request.*` fields.
+- **Rule 4:** Every timestamp string matches `^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$`, round-trips as a real calendar date, and `window.start <= line.timestamp < window.end`. Also verify timestamps are non-decreasing (chronological order).
+- **Rule 5:** Bidirectional `manifest.absent` consistency—every `null` field (and every `ok` scale-target request missing `replica`) is covered by `manifest.absent`, and no covered field has a non-null value.
+- **Rule 6:** Every referenced `provider`, `target`, `service`, and non-null `manifest.absent[].target` is declared.
+- **Rule 7:** If any `size` or `metric` lines exist, units are consistent per `(field, resource)` / `(series, resource)`.
+- **Rule 8 & 100% capture:** `manifest.sampling` is omitted, or `workload` and `request` are `1` (never `< 1`).
+- **Rule 9:** Zero duplicate `payload.id` values within the same `event` type.
+
+### 2. Replay-readiness checks
+
+- Every `scale_target.id` matches `^[A-Za-z0-9_.-]+$`.
+- Every `scale_target` has `reports: "ready"`, **exactly 1** `limit.declared`, at least 1 `replicas.observed` (starting at `window.start`), and at least 1 `outcome: "ok"` request with non-null `times.first_output`.
+- If any `provider.declared` specifies a non-null `replicas.max`, there is at most 1 such provider and every `scale_target` references it.
+- Every `request.ended` satisfies `times.sent <= timestamp`, and when non-null: `times.sent <= times.first_output <= timestamp` and `times.sent <= times.started <= timestamp`.
+- Zero unclosed or dropped workload IDs: check that every `request.ended` references a `workload.id` with a `workload.arrived` line, and check the count of workloads missing `workload.ended` (should be zero, or only a small fraction straddling `window.end`).
+- User partition tag coverage: print the percentage of `workload.arrived` lines that include the partition tag key, and warn if any substantial share is missing it.
+- Multi-class donor check: every `class` containing zero-request workloads has at least one `completed` workload with requests.
+
+### 3. Idle-baseline sanity check
+
+For each `scale_target`:
+
+1. Isolate low-load periods (for example, the quiet lead-in or intervals in the lowest concurrency quartile).
+2. Compute **idle p50 and p95 latency** in milliseconds using the exact latency span declared in that target's `limit.declared` (`sent` or `started` → `first_output` or `ended`).
+3. **Compare idle p95 against `limit.max`:** If idle p95 is already close to (for example, ≥ 80% of) or above the declared unhealthy threshold, **stop and flag this before handoff**. This almost always means the wrong latency span was mapped (`ended` instead of `first_output`), the wrong unit was entered (`ms` vs `s`), clock skew inflated durations, or the declared SLA threshold is tighter than unloaded baseline latency.
+
+### 4. Keep raw latencies unsmoothed
+
+Do **not** strip outliers, cap tail latencies, round timestamps to coarse buckets, or synthetically smooth request durations. Real tail latency spikes and queueing contention are essential for accurate replay.
+
+---
+
+## Handoff summary
+
+Keep the final message concise and scannable (choices were already approved at the midpoint). After all checks pass and your temporary pulls/scripts are deleted, return the `.jsonl` path with these bullets to share with Arklow:
+
+- **File:** Path, size, line count, UTC window, and whether it contains a surge or is the busiest window in retention.
+- **Partition tag key:** Tag key name (for example, `user`) and % of workloads carrying it.
+- **Workloads:** Total count, distinct `class` values, distinct user count, outcome breakdown, and any hidden retry attempts.
+- **Scale targets:** Compact table with anonymized ID, `min`/`max`, shared quota (plus any broader cap shared with non-exported services), declared limit, observed ready range, and **idle p50 / p95 vs. limit**. Note any scaled targets skipped for lacking per-request records.
+- **Replay defaults (only if absent from the `.jsonl`):**
+  - Default timeout in seconds, or `"none / no strict deadline"`.
+  - Measured or estimated scale-up/scale-down boot delay in seconds (noting if machine provisioning is included).
+- **Checks:** Confirm local anonymization, zero payloads/PII, temporary pulls deleted, 100% unsampled capture, raw unsmoothed latencies, and all self-checks passed.
+````
