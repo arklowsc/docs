@@ -9,6 +9,19 @@ description: ""
       <Tab title="TypeScript">
         ```bash
         npm install @arklowsc/sdk
+        npm install -D typescript @types/node
+        npm pkg set type=module
+        ```
+
+        Create `tsconfig.json` in your project folder:
+
+        ```json
+        {
+          "compilerOptions": {
+            "module": "nodenext",
+            "types": ["node"]
+          }
+        }
         ```
       </Tab>
       <Tab title="Python">
